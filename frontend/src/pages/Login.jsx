@@ -375,7 +375,7 @@ export default function Login() {
               <div className="text-sm leading-relaxed">
                 <p className="font-semibold text-slate-800">ข้อควรปฏิบัติ</p>
                 <p className="text-slate-600">
-                  ใช้ได้เฉพาะเจ้าหน้าที่ที่ได้รับสิทธิ์ ห้ามบอกรหัสผ่านผู้อื่น และกดออกจากระบบทุกครั้งเมื่อเลิกใช้งานบนเครื่องที่ใช้ร่วมกัน
+                  ข้อมูลเป็นเพียงการจำลอง สำหรับการใช้ demo เท่านั้น (Login: pharmacist01 / Password: 54321) <br />
                 </p>
               </div>
             </div>

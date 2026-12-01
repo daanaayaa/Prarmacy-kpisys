@@ -151,7 +151,7 @@ function WardInput({ value, onChange, locations }) {
                   className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-sm ${i === hi ? 'bg-blue-50' : ''} ${o.done ? 'cursor-default text-slate-400' : 'text-slate-800'}`}
                 >
                   {o.type === 'kw' ? (
-                    <span>เพิ่มคำว่า <b>“{o.name}”</b> <span className="text-xs text-slate-500">(ตัดทุก ward ที่มีคำนี้)</span></span>
+                    <span>เพิ่มคำว่า <b>"{o.name}"</b> <span className="text-xs text-slate-500">(ตัดทุก ward ที่มีคำนี้)</span></span>
                   ) : (
                     <>
                       <span className="truncate">{o.name}</span>
@@ -301,20 +301,35 @@ function useLatestMonth(year) {
   return [month, setMonth];
 }
 
+/** แปลง month_key "YYYY-MM" → label ภาษาไทย */
+function monthKeyLabel(key) {
+  if (!key) return '';
+  const [y, m] = key.split('-');
+  return `${MONTHS[Number(m) - 1]} ${y}`;
+}
+
 /* ───────── 2. เลือกยาที่ไม่นำมาคำนวณ KPI (รายเดือน) ───────── */
 function DrugPanel() {
   const { meta } = useMeta();
   const fileRef = useRef();
   const [year, setYear] = useState(meta.years[0] || '');
   const [month, setMonth] = useLatestMonth(year);
-  const [cut, setCut] = useState(null);      // Set ยาที่ตัดของเดือนนี้ (รวมที่ยังไม่บันทึก)
+  const [cut, setCut] = useState(null);       // Set ยาที่ตัดของเดือนนี้ (รวมที่ยังไม่บันทึก)
   const [base, setBase] = useState(new Set()); // ที่บันทึกไว้แล้ว
-  const [up, setUp] = useState(null);        // ผลอ่านสีจากบัญชียา (รอยืนยัน)
+  const [up, setUp] = useState(null);          // ผลอ่านสีจากบัญชียา (รอยืนยัน)
   const [merge, setMerge] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
   const [error, setError] = useState(null);
   const [tick, setTick] = useState(0);
+
+  // ── ตัดยาอัตโนมัติ (copy จากเดือนก่อน) ──
+  const [autoMonths, setAutoMonths] = useState(null); // null = ยังไม่โหลด
+  const [autoOpen, setAutoOpen] = useState(false);
+  const [autoFrom, setAutoFrom] = useState('');
+  const [autoMerge, setAutoMerge] = useState(false);
+  const [autoPending, setAutoPending] = useState(null); // ผลที่รอยืนยัน
+  const autoRef = useRef();
 
   const key = month ? `${year}-${String(month).padStart(2, '0')}` : '';
   const scopeLabel = month ? `${MONTHS[month - 1]} ${year}` : '…';
@@ -322,7 +337,7 @@ function DrugPanel() {
   useEffect(() => {
     if (!key) return undefined;
     let alive = true;
-    setCut(null); setUp(null);
+    setCut(null); setUp(null); setAutoPending(null);
     api('/filter/drug-exclusions').then((rows) => {
       if (!alive) return;
       const s = new Set(rows.filter((r) => r.month_key === key).map((r) => r.item_code));
@@ -330,6 +345,14 @@ function DrugPanel() {
     }).catch(setError);
     return () => { alive = false; };
   }, [key, tick]);
+
+  // ปิด dropdown อัตโนมัติเมื่อ click นอก
+  useEffect(() => {
+    if (!autoOpen) return undefined;
+    const h = (e) => { if (autoRef.current && !autoRef.current.contains(e.target)) setAutoOpen(false); };
+    document.addEventListener('mousedown', h);
+    return () => document.removeEventListener('mousedown', h);
+  }, [autoOpen]);
 
   const cand = useAsync(
     () => (year && month ? api(`/filter/drugs?${qs({ year, month, limit: 1000 })}`) : Promise.resolve({ items: [] })),
@@ -347,6 +370,7 @@ function DrugPanel() {
     } catch (e) { setError(e); } finally { setBusy(false); }
   };
 
+  // ── อัพโหลดบัญชียา (.xls) ──
   const pick = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -362,6 +386,35 @@ function DrugPanel() {
     } catch (err) { setError(err); } finally { setBusy(false); }
   };
 
+  // ── ตัดยาอัตโนมัติ: เปิด dropdown + โหลดรายการเดือน ──
+  const openAuto = async () => {
+    setAutoOpen((v) => !v);
+    if (autoMonths === null) {
+      try {
+        const rows = await api('/filter/drug-exclusions/months');
+        setAutoMonths(rows);
+        // ตั้ง default = เดือนก่อนหน้าถ้ามี
+        if (!autoFrom && rows.length > 0) {
+          const prev = rows.find((r) => r.month_key < key) || rows[0];
+          setAutoFrom(prev.month_key);
+        }
+      } catch (err) { setError(err); }
+    }
+  };
+
+  const applyAuto = async () => {
+    if (!autoFrom) return;
+    setBusy(true); setError(null); setAutoPending(null);
+    try {
+      const r = await api('/filter/drug-exclusions/copy-from', {
+        method: 'POST',
+        body: { from_month: autoFrom, to_month: key, mode: autoMerge ? 'merge' : 'replace' },
+      });
+      setMsg(`ตัดยาอัตโนมัติแล้ว — คัดลอกจาก ${monthKeyLabel(autoFrom)} → ${scopeLabel} (${r.now.toLocaleString()} รายการยา, กระทบ ${r.rowsAffected.toLocaleString()} order)`);
+      setAutoOpen(false); setTick((t) => t + 1);
+    } catch (err) { setError(err); } finally { setBusy(false); }
+  };
+
   return (
     <Panel title="ยาที่ไม่นำมาคำนวณ KPI" subtitle="เลือกเดือน แล้วกำหนดว่ายาแต่ละตัว นับ หรือ ตัด — มีผลกับ Dashboard / Report ทันที ไม่ต้อง import ใหม่">
       <ErrorBox error={error} />
@@ -372,9 +425,96 @@ function DrugPanel() {
         <Field label="เดือน">
           <select className="input" value={month} onChange={(e) => setMonth(e.target.value)}>{MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}</select>
         </Field>
+
+        {/* ── ปุ่มฝั่งขวา ── */}
         <div className="ml-auto flex items-center gap-2">
+          {/* ปุ่มตัดยาอัตโนมัติ */}
+          <div className="relative" ref={autoRef}>
+            <button
+              className="btn btn-primary flex items-center gap-1.5"
+              disabled={busy || !month}
+              onClick={openAuto}
+              title="คัดลอกรายการยาที่ตัดจากเดือนก่อนหน้า โดยไม่ต้องอัพโหลดไฟล์ใหม่"
+            >
+              {/* ไอคอน magic wand */}
+              <svg className="h-4 w-4" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 17L9 11M9 3l1 2M14 4l-1 2M17 9l-2 1M5 5l2 1" />
+                <path d="M9 11l6 6" strokeWidth="2.2" />
+              </svg>
+              ตัดยาอัตโนมัติ
+              <svg className={`h-3.5 w-3.5 transition-transform ${autoOpen ? 'rotate-180' : ''}`} viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M2 4l4 4 4-4" /></svg>
+            </button>
+
+            {autoOpen && (
+              <div className="absolute right-0 top-full z-30 mt-2 w-80 rounded-2xl border border-blue-100 bg-white p-4 shadow-xl ring-1 ring-black/5">
+                <div className="mb-3 flex items-center gap-2">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-50 text-blue-600">
+                    <svg className="h-4 w-4" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M3 17L9 11M9 3l1 2M14 4l-1 2M17 9l-2 1M5 5l2 1" /><path d="M9 11l6 6" strokeWidth="2.2" />
+                    </svg>
+                  </span>
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900">ตัดยาอัตโนมัติ</div>
+                    <div className="text-xs text-slate-500">คัดลอกรายการยาที่ตัดจากเดือนที่เลือก</div>
+                  </div>
+                </div>
+
+                {autoMonths === null ? (
+                  <div className="py-4 text-center text-sm text-slate-400">กำลังโหลด…</div>
+                ) : autoMonths.length === 0 ? (
+                  <div className="rounded-lg bg-amber-50 px-3 py-2.5 text-sm text-amber-800">
+                    ยังไม่มีรายการยาที่ตัดไว้ในระบบ<br />
+                    <span className="text-xs">กรุณาตั้งค่ายาเดือนแรกด้วยตนเองหรืออัพโหลดบัญชียา (.xls) ก่อน</span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="mb-2 text-xs font-medium text-slate-600">คัดลอกจากเดือน</div>
+                    <select
+                      className="input w-full"
+                      value={autoFrom}
+                      onChange={(e) => setAutoFrom(e.target.value)}
+                    >
+                      {autoMonths
+                        .filter((row) => row.month_key !== key)
+                        .map((row) => (
+                          <option key={row.month_key} value={row.month_key}>
+                            {monthKeyLabel(row.month_key)} ({row.count.toLocaleString()} รายการยา)
+                          </option>
+                        ))}
+                    </select>
+
+                    <div className="mt-3 text-xs font-medium text-slate-600">ใช้กับเดือน</div>
+                    <div className="mt-1 rounded-lg bg-slate-50 px-3 py-2 text-sm font-medium text-slate-800">{scopeLabel}</div>
+
+                    <label className="mt-3 flex items-center gap-2 text-xs text-slate-600 select-none cursor-pointer">
+                      <input type="checkbox" checked={autoMerge} onChange={(e) => setAutoMerge(e.target.checked)} className="rounded" />
+                      รวมกับที่ตัดไว้เดิม (ไม่แทนที่)
+                    </label>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      ถ้าไม่เลือก: จะแทนที่รายการยาที่ตัดของ{scopeLabel}ทั้งหมด
+                    </p>
+
+                    <div className="mt-4 flex gap-2">
+                      <button className="btn flex-1" disabled={busy} onClick={() => setAutoOpen(false)}>ยกเลิก</button>
+                      <button
+                        className="btn btn-primary flex-1"
+                        disabled={busy || !autoFrom || autoMonths.filter((r) => r.month_key !== key).length === 0}
+                        onClick={applyAuto}
+                      >
+                        {busy ? 'กำลังตั้งค่า…' : 'ตัดยาอัตโนมัติ'}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* ปุ่มอัพโหลดบัญชียา .xls (ยังคงไว้) */}
           <input ref={fileRef} type="file" accept=".xls,.xlsx" className="hidden" onChange={pick} />
-          <button className="btn" disabled={busy || !month} onClick={() => fileRef.current.click()} title="ยาสีแดงในคอลัมน์ PTTC = ตัด, สีเขียว = นับ">ตั้งตามบัญชียา (.xls)</button>
+          <button className="btn" disabled={busy || !month} onClick={() => fileRef.current.click()} title="ยาสีแดงในคอลัมน์ PTTC = ตัด, สีเขียว = นับ">
+            ตั้งตามบัญชียา (.xls)
+          </button>
         </div>
       </div>
 

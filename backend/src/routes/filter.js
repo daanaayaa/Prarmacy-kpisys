@@ -55,6 +55,64 @@ r.put('/filter/drug-exclusions', wrap(async (req, res) => {
   res.json(await setDrugExclusions(key, codes));
 }));
 
+/* ---- ดึงรายการเดือนที่มีการตัดยาไว้ (สำหรับ dropdown "ตัดยาอัตโนมัติ") ---- */
+r.get('/filter/drug-exclusions/months', wrap(async (_req, res) => {
+  const { rows } = await query(
+    `SELECT month_key, count(*)::int AS count
+       FROM drug_exclusions
+      WHERE month_key ~ '^\\d{4}-(0[1-9]|1[0-2])$'
+      GROUP BY month_key
+      ORDER BY month_key DESC
+      LIMIT 24`
+  );
+  res.json(rows);
+}));
+
+/* ---- คัดลอกรายการยาที่ตัดจากเดือน from_month -> to_month (ตัดยาอัตโนมัติ) ---- */
+r.post('/filter/drug-exclusions/copy-from', wrap(async (req, res) => {
+  const { from_month, to_month, mode } = req.body || {};
+  if (!from_month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(from_month))
+    return res.status(400).json({ error: 'กรุณาระบุเดือนต้นทาง (from_month) ให้ถูกต้อง เช่น 2026-10' });
+  if (!to_month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(to_month))
+    return res.status(400).json({ error: 'กรุณาระบุเดือนปลายทาง (to_month) ให้ถูกต้อง เช่น 2026-11' });
+
+  const prev = (await query('SELECT count(*)::int AS n FROM drug_exclusions WHERE month_key = $1', [to_month])).rows[0].n;
+
+  if (mode === 'merge') {
+    await query(
+      `INSERT INTO drug_exclusions (month_key, item_code)
+       SELECT $2, item_code FROM drug_exclusions WHERE month_key = $1
+       ON CONFLICT DO NOTHING`,
+      [from_month, to_month]
+    );
+  } else {
+    // replace: ลบเดิมแล้ว copy ใหม่
+    await query('DELETE FROM drug_exclusions WHERE month_key = $1', [to_month]);
+    await query(
+      `INSERT INTO drug_exclusions (month_key, item_code)
+       SELECT $2, item_code FROM drug_exclusions WHERE month_key = $1
+       ON CONFLICT DO NOTHING`,
+      [from_month, to_month]
+    );
+  }
+
+  const now = (await query('SELECT count(*)::int AS n FROM drug_exclusions WHERE month_key = $1', [to_month])).rows[0].n;
+
+  // นับว่าตัดยาได้กี่ order ในเดือนปลายทาง
+  const [y, m] = to_month.split('-').map(Number);
+  const fromDate = `${y}-${String(m).padStart(2, '0')}-01`;
+  const toDate = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`;
+  const codes = (await query('SELECT item_code FROM drug_exclusions WHERE month_key = $1', [to_month])).rows.map((row) => row.item_code);
+  const aff = codes.length ? (await query(
+    `SELECT count(*)::int AS n FROM orders o
+      WHERE o.excl_reason IS NULL AND o.item_code = ANY($1)
+        AND o.order_date >= $2::date AND o.order_date < $3::date`,
+    [codes, fromDate, toDate]
+  )).rows[0].n : 0;
+
+  res.json({ from_month, to_month, mode: mode === 'merge' ? 'merge' : 'replace', previous: prev, now, rowsAffected: aff });
+}));
+
 /* ---- นำเข้ารายการยาจากสีในบัญชียา (คอลัมน์ PTTC: เขียว = นับ, แดง = ตัด) ---- */
 r.post('/filter/pttc-list/upload', upload.single('file'), wrap(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'ไม่พบไฟล์' });
@@ -81,16 +139,16 @@ r.post('/filter/pttc-list/apply', wrap(async (req, res) => {
     await setDrugExclusions(key, s.red);
   }
   // ผลต่อข้อมูลที่มีอยู่ในช่วงนั้น: แถว "ที่ผ่านกฎข้อมูลดิบ" ซึ่งถูกตัดเพราะเป็นยาสีแดง
-  const y = parseInt(year, 10); const m = parseInt(month, 10);
+  const y = parseInt(year, 10); const mo = parseInt(month, 10);
   const params = [s.red]; let where = 'o.excl_reason IS NULL AND o.item_code = ANY($1)';
   if (y) {
-    const from = m ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-01-01`;
-    const to = m ? (m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`) : `${y + 1}-01-01`;
+    const from = mo ? `${y}-${String(mo).padStart(2, '0')}-01` : `${y}-01-01`;
+    const to = mo ? (mo === 12 ? `${y + 1}-01-01` : `${y}-${String(mo + 1).padStart(2, '0')}-01`) : `${y + 1}-01-01`;
     params.push(from, to); where += ' AND o.order_date >= $2::date AND o.order_date < $3::date';
   }
   const aff = (await query(`SELECT count(*)::int AS n FROM orders o WHERE ${where}`, params)).rows[0].n;
-  const now = (await query('SELECT count(*)::int AS n FROM drug_exclusions WHERE month_key = $1', [key])).rows[0].n;
-  res.json({ month_key: key, mode: mode === 'merge' ? 'merge' : 'replace', previous: prev, now, red: s.red.length, rowsAffected: aff });
+  const now2 = (await query('SELECT count(*)::int AS n FROM drug_exclusions WHERE month_key = $1', [key])).rows[0].n;
+  res.json({ month_key: key, mode: mode === 'merge' ? 'merge' : 'replace', previous: prev, now: now2, red: s.red.length, rowsAffected: aff });
 }));
 
 // แปลงยาที่ตัดแบบ "ทุกเดือน" ('*') เป็นรายเดือน (ทุกเดือนที่มีข้อมูล) แล้วลบ '*'
